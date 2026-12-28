@@ -4,7 +4,7 @@ use http::{
     HeaderMap, Method, Request, Response, StatusCode,
     header::{self, HeaderName, HeaderValue},
 };
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use percent_encoding::percent_decode_str;
 use std::{
@@ -42,27 +42,32 @@ impl App {
             .get(header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|s| s.parse::<usize>().ok())
+            && length > self.config.max_request_bytes
         {
-            if length > self.config.max_request_bytes {
-                return plain(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "Request body is too large.\n",
-                );
-            }
-        }
-        let body = match body.collect().await {
-            Ok(collected) => collected.to_bytes(),
-            Err(error) => {
-                warn!(%error, "could not read request body");
-                return plain(StatusCode::BAD_REQUEST, "Could not read request body.\n");
-            }
-        };
-        if body.len() > self.config.max_request_bytes {
             return plain(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "Request body is too large.\n",
             );
         }
+        let body = match timeout(
+            Duration::from_secs(self.config.request_timeout_seconds),
+            Limited::new(body, self.config.max_request_bytes).collect(),
+        )
+        .await
+        {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
+                return plain(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Request body is too large.\n",
+                );
+            }
+            Ok(Err(error)) => {
+                warn!(%error, "could not read request body");
+                return plain(StatusCode::BAD_REQUEST, "Could not read request body.\n");
+            }
+            Err(_) => return plain(StatusCode::REQUEST_TIMEOUT, "Request body timed out.\n"),
+        };
         self.route(
             parts.method,
             parts.uri,
@@ -98,6 +103,9 @@ impl App {
             Ok(path) => path,
             Err(()) => return plain(StatusCode::BAD_REQUEST, "Invalid request path.\n"),
         };
+        if is_sensitive_path(&relative) {
+            return plain(StatusCode::FORBIDDEN, "Forbidden.\n");
+        }
         let candidate = self.config.document_root.join(&relative);
         let target = match self.resolve_target(&candidate, request_path).await {
             Ok(Some(target)) => target,
@@ -328,6 +336,23 @@ fn is_php(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("php"))
 }
 
+fn is_sensitive_path(path: &Path) -> bool {
+    path.components().any(|part| {
+        let Component::Normal(name) = part else {
+            return false;
+        };
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        name.starts_with('.')
+            || name.ends_with('~')
+            || [
+                ".bak", ".backup", ".old", ".orig", ".sql", ".log", ".ini", ".env", ".dist",
+                ".save", ".swp",
+            ]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cgi_params(
     method: &Method,
@@ -392,17 +417,30 @@ fn cgi_params(
         if name == header::CONTENT_LENGTH {
             continue;
         }
+        // Never pass the client-controlled Proxy header as HTTP_PROXY: CGI
+        // programs may interpret it as a proxy configuration environment variable.
+        if name.as_str() == "proxy" {
+            continue;
+        }
         let cgi_name = format!("HTTP_{}", name.as_str().replace('-', "_").to_uppercase());
-        params.insert(cgi_name, value.into());
+        let separator = if name == header::COOKIE { "; " } else { ", " };
+        params
+            .entry(cgi_name)
+            .and_modify(|existing: &mut String| {
+                existing.push_str(separator);
+                existing.push_str(value);
+            })
+            .or_insert_with(|| value.into());
     }
     params
 }
 
 fn split_host(host: &str) -> (&str, &str) {
-    if let Some((name, port)) = host.rsplit_once(':') {
-        if !name.contains(']') && port.chars().all(|ch| ch.is_ascii_digit()) {
-            return (name, port);
-        }
+    if let Some((name, port)) = host.rsplit_once(':')
+        && !name.contains(']')
+        && port.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return (name, port);
     }
     (host, "80")
 }
@@ -498,6 +536,69 @@ mod tests {
         assert!(safe_relative_path("/assets/site.css").is_ok());
     }
     #[test]
+    fn sensitive_paths_are_denied() {
+        for path in [
+            ".git/config",
+            "wp-config.php.bak",
+            "backup.SQL",
+            "site/.env",
+        ] {
+            assert!(is_sensitive_path(Path::new(path)), "{path}");
+        }
+        assert!(!is_sensitive_path(Path::new("wp-content/style.css")));
+    }
+
+    #[tokio::test]
+    async fn routing_serves_files_blocks_secrets_and_rewrites_missing_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "zap-routing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("index.php"), "<?php").unwrap();
+        std::fs::write(root.join("style.css"), "body {}").unwrap();
+        std::fs::write(root.join("wp-config.php.bak"), "secret").unwrap();
+        let config = Config {
+            document_root: root.canonicalize().unwrap(),
+            php_backend: None,
+            ..Config::default()
+        };
+        let app = App::new(config);
+        let remote = "127.0.0.1:1234".parse().unwrap();
+        for (path, expected) in [
+            ("/style.css", StatusCode::OK),
+            ("/wp-config.php.bak", StatusCode::FORBIDDEN),
+            ("/a-permalink/", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let response = app
+                .route(
+                    Method::GET,
+                    path.parse().unwrap(),
+                    http::Version::HTTP_11,
+                    HeaderMap::new(),
+                    Bytes::new(),
+                    remote,
+                )
+                .await;
+            assert_eq!(response.status(), expected, "{path}");
+        }
+        std::fs::remove_file(root.join("index.php")).unwrap();
+        std::fs::remove_file(root.join("style.css")).unwrap();
+        std::fs::remove_file(root.join("wp-config.php.bak")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn body_limit_rejects_oversized_body() {
+        let body = Full::new(Bytes::from_static(b"12345"));
+        let error = Limited::new(body, 4).collect().await.unwrap_err();
+        assert!(error.is::<http_body_util::LengthLimitError>());
+    }
+    #[test]
     fn cgi_status_and_headers_are_forwarded() {
         let response = parse_cgi_response(
             Bytes::from_static(
@@ -508,6 +609,24 @@ mod tests {
         .unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
         assert_eq!(response.headers()["x-zap"], "yes");
+    }
+
+    #[test]
+    fn client_proxy_header_is_not_forwarded_to_cgi() {
+        let mut headers = HeaderMap::new();
+        headers.insert("proxy", HeaderValue::from_static("http://attacker.example"));
+        let params = cgi_params(
+            &Method::GET,
+            &"/".parse().unwrap(),
+            http::Version::HTTP_11,
+            &headers,
+            b"",
+            "127.0.0.1:1234".parse().unwrap(),
+            Path::new("."),
+            Path::new("index.php"),
+            "/index.php",
+        );
+        assert!(!params.contains_key("HTTP_PROXY"));
     }
 
     #[test]

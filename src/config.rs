@@ -46,7 +46,7 @@ pub enum ConfigError {
     #[error("invalid TOML in {path}: {source}")]
     Parse {
         path: PathBuf,
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("document_root does not exist or cannot be resolved ({path}): {source}")]
     DocumentRoot {
@@ -57,6 +57,12 @@ pub enum ConfigError {
     NoConnections,
     #[error("max_request_bytes and max_response_bytes must be greater than zero")]
     NoBodyLimit,
+    #[error("request_timeout_seconds must be greater than zero")]
+    NoTimeout,
+    #[error("index_files must contain only simple file names")]
+    InvalidIndex,
+    #[error("document_root must be a directory")]
+    NotDirectory,
 }
 
 impl Config {
@@ -67,7 +73,7 @@ impl Config {
         })?;
         let mut config: Self = toml::from_str(&text).map_err(|source| ConfigError::Parse {
             path: path.into(),
-            source,
+            source: Box::new(source),
         })?;
         if config.document_root.is_relative() {
             let base = path.parent().unwrap_or_else(|| Path::new("."));
@@ -86,6 +92,17 @@ impl Config {
         }
         if config.max_request_bytes == 0 || config.max_response_bytes == 0 {
             return Err(ConfigError::NoBodyLimit);
+        }
+        if config.request_timeout_seconds == 0 {
+            return Err(ConfigError::NoTimeout);
+        }
+        if !config.document_root.is_dir() {
+            return Err(ConfigError::NotDirectory);
+        }
+        if config.index_files.iter().any(|name| {
+            name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':'])
+        }) {
+            return Err(ConfigError::InvalidIndex);
         }
         Ok(config)
     }

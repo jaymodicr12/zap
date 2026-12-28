@@ -171,7 +171,7 @@ mod tests {
     #[test]
     fn parameter_encoding_uses_short_and_long_lengths() {
         let mut out = Vec::new();
-        encode_param(&mut out, b"A", &vec![b'x'; 130]);
+        encode_param(&mut out, b"A", &[b'x'; 130]);
         assert_eq!(out[0], 1);
         assert_eq!(&out[1..5], &(0x8000_0082u32.to_be_bytes()));
     }

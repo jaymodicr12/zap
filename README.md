@@ -2,7 +2,7 @@
 
 ZAP is an experimental Rust HTTP server that serves static files and forwards PHP requests to a FastCGI backend. You can try installing WordPress locally with it, but WordPress installation, login, uploads and permalinks have not yet been verified. A static page and a PHP probe have been tested on Windows.
 
-Keep ZAP on `127.0.0.1` for local development. It is not production-ready: TLS, process supervision and other security features are missing. It does not deny access to sensitive non-PHP files such as configuration files or backups in the document root. Do not expose it to a network or the internet.
+Keep ZAP on `127.0.0.1` for local development. It is not production-ready: TLS, process supervision and other security features are missing. Some common sensitive file names are blocked, but this is not a complete access-control policy; keep secrets and backups outside the document root. Do not expose it to a network or the internet.
 
 ## Run it
 
@@ -45,6 +45,17 @@ Keep PHP running and open `http://127.0.0.1:8080/probe.php`. A 502 or 504 means 
 
 ZAP does not start PHP or MySQL automatically; keep both running while using WordPress.
 
+## Test the PHP gateway
+
+The ordinary `cargo test` suite does not require PHP. To run the additional integration test with a real PHP CGI process on temporary local ports:
+
+```powershell
+$env:ZAP_TEST_PHP_CGI = 'C:\php\php-cgi.exe'
+cargo test --test php_integration -- --ignored
+```
+
+The test starts isolated ZAP and PHP processes, then checks a rewritten URL, request and response cookies, a multipart upload and a static file. It uses temporary files and does not need or alter a WordPress database. It does not replace a full WordPress installation test.
+
 ## Configuration
 
 `zap.toml` is loaded from the current directory by default. Pass another path as the only argument if desired:
@@ -53,7 +64,7 @@ ZAP does not start PHP or MySQL automatically; keep both running while using Wor
 cargo run -- C:\sites\wordpress\zap.toml
 ```
 
-The document root is resolved relative to the configuration file, not the current working directory. `max_request_bytes` limits request bodies, `max_response_bytes` limits PHP output, `request_timeout_seconds` limits the FastCGI operation, and `max_connections` limits concurrent connections. These are preliminary: static files and request bodies are buffered in memory, and requests without a usable Content-Length are checked after collection. Do not rely on these limits as production safeguards.
+The document root is resolved relative to the configuration file, not the current working directory. `max_request_bytes` limits request bodies while they are read, `max_response_bytes` limits PHP output, `request_timeout_seconds` limits both body reading and the FastCGI operation separately, and `max_connections` limits concurrent connections. These controls are preliminary: static files and bounded request bodies are buffered in memory. Do not rely on these limits as production safeguards.
 
 ## Request lifecycle
 
