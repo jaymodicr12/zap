@@ -14,12 +14,31 @@ pub struct Config {
     pub listen: SocketAddr,
     pub document_root: PathBuf,
     pub php_backend: Option<SocketAddr>,
+    pub php_pool: Option<PhpPool>,
     pub max_request_bytes: usize,
     pub max_response_bytes: usize,
     pub request_timeout_seconds: u64,
     pub max_connections: usize,
     pub wordpress_rewrite: bool,
     pub index_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhpPool {
+    pub executable: PathBuf,
+    #[serde(default = "default_workers")]
+    pub workers: usize,
+    #[serde(default = "default_max_requests")]
+    pub max_requests: usize,
+}
+
+fn default_workers() -> usize {
+    2
+}
+
+fn default_max_requests() -> usize {
+    500
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -36,7 +55,8 @@ impl Default for Config {
             header_timeout_seconds: 10,
             listen: "127.0.0.1:8080".parse().expect("valid default address"),
             document_root: PathBuf::from("./www"),
-            php_backend: Some("127.0.0.1:9000".parse().expect("valid default address")),
+            php_backend: None,
+            php_pool: None,
             max_request_bytes: 8 * 1024 * 1024,
             max_response_bytes: 32 * 1024 * 1024,
             request_timeout_seconds: 30,
@@ -78,6 +98,12 @@ pub enum ConfigError {
     KeyInsideRoot,
     #[error("cannot resolve TLS key: {0}")]
     KeyPath(std::io::Error),
+    #[error("choose either php_backend or [php_pool]")]
+    ConflictingPhp,
+    #[error("php_pool requires 1 to 64 workers and a positive max_requests")]
+    InvalidPool,
+    #[error("cannot resolve php_pool.executable: {0}")]
+    PhpExecutable(std::io::Error),
 }
 
 impl Config {
@@ -91,6 +117,20 @@ impl Config {
             source: Box::new(source),
         })?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
+        if let Some(pool) = &mut config.php_pool {
+            if !(1..=64).contains(&pool.workers) || pool.max_requests == 0 {
+                return Err(ConfigError::InvalidPool);
+            }
+            if config.php_backend.is_some() {
+                return Err(ConfigError::ConflictingPhp);
+            }
+            pool.executable = base
+                .join(&pool.executable)
+                .canonicalize()
+                .map_err(ConfigError::PhpExecutable)?;
+        } else if config.php_backend.is_none() {
+            config.php_backend = Some(([127, 0, 0, 1], 9000).into());
+        }
         config.document_root = base.join(&config.document_root);
         if let Some(tls) = &mut config.tls {
             tls.certificate = base.join(&tls.certificate);

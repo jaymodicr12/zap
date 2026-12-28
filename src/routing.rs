@@ -1,4 +1,4 @@
-use crate::{config::Config, fastcgi};
+use crate::{config::Config, fastcgi, php_pool::Pool};
 use bytes::Bytes;
 use http::{
     HeaderMap, Method, Request, Response, StatusCode,
@@ -27,12 +27,20 @@ pub fn buffered(bytes: Bytes) -> ResponseBody {
 #[derive(Clone)]
 pub struct App {
     config: Arc<Config>,
+    pool: Option<Arc<Pool>>,
 }
 
 impl App {
-    pub fn new(config: Config) -> Self {
+    pub fn new(config: Config, pool: Option<Pool>) -> Self {
         Self {
             config: Arc::new(config),
+            pool: pool.map(Arc::new),
+        }
+    }
+
+    pub async fn shutdown(self) {
+        if let Some(pool) = self.pool {
+            pool.shutdown().await;
         }
     }
 
@@ -238,12 +246,6 @@ impl App {
         script_path: PathBuf,
         script_name: String,
     ) -> ServerResponse {
-        let Some(backend) = self.config.php_backend else {
-            return plain(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "PHP FastCGI is not configured.\n",
-            );
-        };
         let params = cgi_params(
             &method,
             &uri,
@@ -258,7 +260,16 @@ impl App {
         );
         let result = timeout(
             Duration::from_secs(self.config.request_timeout_seconds),
-            fastcgi::execute(backend, &params, &body, self.config.max_response_bytes),
+            async {
+                let limit = self.config.max_response_bytes;
+                if let Some(pool) = &self.pool {
+                    pool.execute(&params, &body, limit).await
+                } else if let Some(backend) = self.config.php_backend {
+                    fastcgi::execute(backend, &params, &body, limit).await
+                } else {
+                    Err(fastcgi::Error::Unavailable)
+                }
+            },
         )
         .await;
         match result {
@@ -277,6 +288,10 @@ impl App {
                     }
                 }
             }
+            Ok(Err(fastcgi::Error::Unavailable)) => plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No PHP workers available.\n",
+            ),
             Ok(Err(error)) => {
                 warn!(%error, "PHP FastCGI request failed");
                 plain(StatusCode::BAD_GATEWAY, "PHP FastCGI request failed.\n")
@@ -594,7 +609,7 @@ mod tests {
             php_backend: None,
             ..Config::default()
         };
-        let app = App::new(config);
+        let app = App::new(config, None);
         let remote = "127.0.0.1:1234".parse().unwrap();
         for (path, expected) in [
             ("/style.css", StatusCode::OK),

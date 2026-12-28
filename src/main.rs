@@ -1,5 +1,6 @@
 mod config;
 mod fastcgi;
+mod php_pool;
 mod routing;
 mod static_files;
 
@@ -40,9 +41,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let header_timeout = Duration::from_secs(config.header_timeout_seconds);
     let drain_timeout = Duration::from_secs(config.request_timeout_seconds);
     let listener = TcpListener::bind(config.listen).await?;
-    info!(listen = %listener.local_addr()?, https = tls.is_some(), document_root = %config.document_root.display(), php_backend = ?config.php_backend, "ZAP Web Server started");
     let permits = Arc::new(Semaphore::new(config.max_connections));
-    let app = App::new(config);
+    let pool = match &config.php_pool {
+        Some(settings) => Some(php_pool::Pool::start(settings).await?),
+        None => None,
+    };
+    info!(listen = %listener.local_addr()?, https = tls.is_some(), document_root = %config.document_root.display(), php_backend = ?config.php_backend, php_workers = config.php_pool.as_ref().map_or(0, |p| p.workers), "ZAP Web Server started");
+    let app = App::new(config, pool);
     let (shutdown, stop) = watch::channel(false);
     let mut connections = JoinSet::new();
     let signal = tokio::signal::ctrl_c();
@@ -92,6 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         warn!("shutdown deadline reached");
         connections.shutdown().await;
     }
+    app.shutdown().await;
     Ok(())
 }
 

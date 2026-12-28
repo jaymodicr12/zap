@@ -20,6 +20,8 @@ const REQUEST_ID: u16 = 1;
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("No PHP workers available")]
+    Unavailable,
     #[error("FastCGI connection failed: {0}")]
     Connect(#[source] std::io::Error),
     #[error("FastCGI I/O failed: {0}")]

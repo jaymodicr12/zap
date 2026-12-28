@@ -30,7 +30,7 @@ jobs:
       - name: Test real PHP requests
         run: |
           export ZAP_TEST_PHP_CGI="$(command -v php-cgi)"
-          cargo test --locked --test php_integration -- --ignored
+          cargo test --locked -- --ignored
 
   windows:
     name: Windows tests and demo

@@ -4,7 +4,7 @@ ZAP is available under the [MIT License](LICENSE).
 
 ZAP serves static files and forwards PHP requests to a FastCGI backend. The Windows setup has been used for WordPress installation, login and plugin installation. The current build has been checked against the WordPress setup page over HTTPS.
 
-Keep ZAP on `127.0.0.1` for local development. Public deployment still requires load testing, a review of filesystem permissions and isolation, and supervision for ZAP and PHP. Keep backups and credentials outside the document root.
+Keep ZAP on `127.0.0.1` for local development. Public deployment still requires load testing, a review of filesystem permissions and isolation, and supervision for ZAP. Keep backups and credentials outside the document root.
 
 ## Run it
 
@@ -26,6 +26,23 @@ ZAP forwards `.php` requests over FastCGI. Start PHP CGI in a separate PowerShel
 ```
 
 Keep PHP running and open `http://127.0.0.1:8080/probe.php`. A 502 or 504 means the backend connection failed or timed out; check the PHP window, the `php_backend` address and ZAP logs. Start PHP on port 9000 only if no other process is already listening there.
+
+### Let ZAP manage PHP
+
+To start PHP automatically, remove the `php_backend` line from your configuration and add this section at the end. Use a local copy such as `wordpress.local.toml` for your machine's PHP path.
+
+```toml
+[php_pool]
+executable = 'C:\php\php-cgi.exe'
+workers = 2
+max_requests = 500
+```
+
+Start ZAP with `cargo run --release -- wordpress.local.toml`. For a quick test without WordPress, use a copy of `zap.toml` with the same change and open `http://127.0.0.1:8080/probe.php`. ZAP starts each worker on a separate loopback port, checks that it accepts connections and distributes requests to available workers. Use the full path to the PHP CGI executable, or a path relative to the configuration file.
+
+Each worker handles one request at a time. The pool supports 1 to 64 workers. The defaults are two workers and 500 completed requests per worker. ZAP replaces a worker after its last response, when it exits unexpectedly, or after a failed or timed-out FastCGI exchange. Requests wait for a free worker within `request_timeout_seconds`. A failure after sending a request can return 502 or 504. ZAP only retries a failed connection before it sends any request data.
+
+Ctrl+C drains active HTTP requests before stopping the workers. Keep MySQL running separately for WordPress. With `php_backend` instead of `[php_pool]`, start PHP yourself as shown above.
 
 ## Try WordPress locally
 
@@ -55,7 +72,7 @@ After a Git reset, check for `www/wordpress/index.php` and `www/wordpress/wp-con
 4. Ensure PHP CGI and MySQL are running, restart ZAP with `cargo run`, and open `http://127.0.0.1:8081/` using your configured port. For a fresh installation, follow the WordPress setup screens and enter your database details. If WordPress cannot write `wp-config.php`, follow its instructions to create it manually. An existing site may redirect to its stored site URL; use a separate local copy configured for the local URL.
 5. Try the home page, dashboard login, media upload and a permalink. These workflows need testing with ZAP and may reveal compatibility gaps. Uploads are subject to PHP's upload settings and ZAP's `max_request_bytes`.
 
-ZAP does not start PHP or MySQL automatically; keep both running while using WordPress.
+The supplied WordPress configuration uses external PHP CGI. To have ZAP start PHP, follow the managed PHP instructions above.
 
 ## HTTPS
 
@@ -75,10 +92,10 @@ The ordinary `cargo test` suite does not require PHP. To run the additional inte
 
 ```powershell
 $env:ZAP_TEST_PHP_CGI = 'C:\php\php-cgi.exe'
-cargo test --test php_integration -- --ignored
+cargo test --locked -- --ignored
 ```
 
-The test starts isolated ZAP and PHP processes, then checks a rewritten URL, request and response cookies, a multipart upload and a static file. It uses temporary files and does not need or alter a WordPress database. It does not replace a full WordPress installation test.
+The tests start isolated PHP processes and check worker distribution and recycling, rewritten URLs, request and response cookies, multipart uploads and static files. They use temporary files and need no WordPress database.
 
 ## Test a GitHub push
 
