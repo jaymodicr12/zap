@@ -1,4 +1,20 @@
 /target/
 *.log
 .env
+.env.*
+!.env.example
+/www/wordpress/
+wp-config.php
+*.local.toml
+/certs/
+*.pem
+*.key
+*.p12
+*.pfx
+*.sql
+*.sql.gz
+*.dump
+*.bak
+*.zip
+*.exe
 

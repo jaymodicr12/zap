@@ -61,8 +61,8 @@ pub async fn execute(
     let mut stderr = Vec::new();
     loop {
         let (kind, request_id, content) = read_record(&mut stream).await?;
-        if request_id != REQUEST_ID && request_id != 0 {
-            continue;
+        if request_id != REQUEST_ID {
+            return Err(Error::InvalidRecord);
         }
         match kind {
             STDOUT => {
@@ -77,7 +77,7 @@ pub async fn execute(
                 stderr.extend_from_slice(&content[..content.len().min(available)]);
             }
             END_REQUEST => {
-                if content.len() < 5 {
+                if content.len() != 8 || content[4] != 0 {
                     return Err(Error::InvalidRecord);
                 }
                 let app_status =

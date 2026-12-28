@@ -17,7 +17,12 @@ use std::{
 use tokio::time::timeout;
 use tracing::{debug, error, warn};
 
-pub type ServerResponse = Response<Full<Bytes>>;
+type ResponseBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
+pub type ServerResponse = Response<ResponseBody>;
+
+pub fn buffered(bytes: Bytes) -> ResponseBody {
+    Full::new(bytes).map_err(|never| match never {}).boxed()
+}
 
 #[derive(Clone)]
 pub struct App {
@@ -134,7 +139,7 @@ impl App {
         };
 
         match target {
-            Target::Static(path) => self.serve_static(&method, path).await,
+            Target::Static(path) => crate::static_files::serve(&method, &path, &headers).await,
             Target::Php { path, script_name } => {
                 self.serve_php(
                     method,
@@ -212,34 +217,13 @@ impl App {
         // Canonicalization after the metadata lookup prevents a symlink in www
         // from exposing a file outside of the configured document root.
         let real_path = tokio::fs::canonicalize(path).await?;
-        Ok(real_path.starts_with(&self.config.document_root))
-    }
-
-    async fn serve_static(&self, method: &Method, path: PathBuf) -> ServerResponse {
-        let data = match tokio::fs::read(&path).await {
-            Ok(data) => data,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return plain(StatusCode::NOT_FOUND, "Not found.\n");
-            }
-            Err(error) => {
-                error!(%error, path = %path.display(), "could not read static file");
-                return plain(StatusCode::INTERNAL_SERVER_ERROR, "Could not read file.\n");
-            }
-        };
-        let content_type = mime_guess::from_path(&path).first_or_octet_stream();
-        let length = data.len();
-        let response_body = if method == Method::HEAD {
-            Bytes::new()
-        } else {
-            Bytes::from(data)
-        };
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type.as_ref())
-            .header(header::CONTENT_LENGTH, length)
-            .header("x-content-type-options", "nosniff")
-            .body(Full::new(response_body))
-            .expect("static response uses valid headers")
+        let relative = real_path
+            .strip_prefix(&self.config.document_root)
+            .map_err(|_| std::io::ErrorKind::PermissionDenied)?;
+        if is_sensitive_path(relative) || is_php(path) != is_php(&real_path) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -270,6 +254,7 @@ impl App {
             &self.config.document_root,
             &script_path,
             &script_name,
+            self.config.tls.is_some(),
         );
         let result = timeout(
             Duration::from_secs(self.config.request_timeout_seconds),
@@ -317,7 +302,12 @@ enum Target {
 
 fn safe_relative_path(path: &str) -> Result<PathBuf, ()> {
     let decoded = percent_decode_str(path).decode_utf8().map_err(|_| ())?;
-    if decoded.contains('\\') || decoded.contains('\0') {
+    if decoded.contains(['\\', ':'])
+        || decoded.chars().any(char::is_control)
+        || decoded
+            .split('/')
+            .any(|part| part.ends_with([' ', '.']) && part != ".")
+    {
         return Err(());
     }
     let mut output = PathBuf::new();
@@ -337,16 +327,23 @@ fn is_php(path: &Path) -> bool {
 }
 
 fn is_sensitive_path(path: &Path) -> bool {
+    let mut uploads = false;
     path.components().any(|part| {
         let Component::Normal(name) = part else {
             return false;
         };
         let name = name.to_string_lossy().to_ascii_lowercase();
+        uploads |= name == "uploads";
         name.starts_with('.')
+            || name == "wp-config.php"
+            || name == "wp-config-sample.php"
+            || (uploads && name.ends_with(".php"))
+            || name.contains(".php.")
             || name.ends_with('~')
             || [
                 ".bak", ".backup", ".old", ".orig", ".sql", ".log", ".ini", ".env", ".dist",
-                ".save", ".swp",
+                ".save", ".swp", ".phtml", ".phar", ".php3", ".php4", ".php5", ".php7", ".php8",
+                ".phps", ".pem", ".key", ".toml",
             ]
             .iter()
             .any(|suffix| name.ends_with(suffix))
@@ -364,13 +361,26 @@ fn cgi_params(
     document_root: &Path,
     script_path: &Path,
     script_name: &str,
+    https: bool,
 ) -> BTreeMap<String, String> {
     let mut params = BTreeMap::new();
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("localhost");
-    let (server_name, server_port) = split_host(host);
+    let authority = host.parse::<http::uri::Authority>().ok();
+    let server_name = authority.as_ref().map_or(host, |value| value.host());
+    let server_port = authority
+        .as_ref()
+        .and_then(|value| value.port_u16())
+        .unwrap_or(if https { 443 } else { 80 });
+    params.insert(
+        "REQUEST_SCHEME".into(),
+        if https { "https" } else { "http" }.into(),
+    );
+    if https {
+        params.insert("HTTPS".into(), "on".into());
+    }
     params.insert("GATEWAY_INTERFACE".into(), "CGI/1.1".into());
     // PHP installations with cgi.force_redirect enabled require this marker
     // before accepting a request from a web server/FastCGI gateway.
@@ -400,7 +410,7 @@ fn cgi_params(
     params.insert("PATH_TRANSLATED".into(), cgi_path(script_path));
     params.insert("DOCUMENT_ROOT".into(), cgi_path(document_root));
     params.insert("SERVER_NAME".into(), server_name.into());
-    params.insert("SERVER_PORT".into(), server_port.into());
+    params.insert("SERVER_PORT".into(), server_port.to_string());
     params.insert("REMOTE_ADDR".into(), remote_addr.ip().to_string());
     params.insert("REMOTE_PORT".into(), remote_addr.port().to_string());
     if !body.is_empty() {
@@ -419,7 +429,16 @@ fn cgi_params(
         }
         // Never pass the client-controlled Proxy header as HTTP_PROXY: CGI
         // programs may interpret it as a proxy configuration environment variable.
-        if name.as_str() == "proxy" {
+        if matches!(
+            name.as_str(),
+            "proxy"
+                | "connection"
+                | "transfer-encoding"
+                | "upgrade"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+        ) {
             continue;
         }
         let cgi_name = format!("HTTP_{}", name.as_str().replace('-', "_").to_uppercase());
@@ -433,16 +452,6 @@ fn cgi_params(
             .or_insert_with(|| value.into());
     }
     params
-}
-
-fn split_host(host: &str) -> (&str, &str) {
-    if let Some((name, port)) = host.rsplit_once(':')
-        && !name.contains(']')
-        && port.chars().all(|ch| ch.is_ascii_digit())
-    {
-        return (name, port);
-    }
-    (host, "80")
 }
 
 /// `std::fs::canonicalize` uses a Windows verbatim (`\\?\\`) path. It is
@@ -495,7 +504,8 @@ fn parse_cgi_response(raw: Bytes, suppress_body: bool) -> Result<ServerResponse,
         } else {
             let name =
                 HeaderName::from_bytes(name.as_bytes()).map_err(|_| "invalid header name")?;
-            if name == header::CONNECTION
+            if name == header::CONTENT_LENGTH
+                || name == header::CONNECTION
                 || name == header::TRANSFER_ENCODING
                 || name == header::UPGRADE
             {
@@ -512,18 +522,32 @@ fn parse_cgi_response(raw: Bytes, suppress_body: bool) -> Result<ServerResponse,
     if has_location && !has_status {
         status = StatusCode::FOUND;
     }
+    if status.is_informational() || status.as_u16() > 599 {
+        return Err("invalid final status");
+    }
+    let no_content = matches!(
+        status,
+        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED | StatusCode::RESET_CONTENT
+    );
+    if !no_content && (!suppress_body || !body.is_empty()) {
+        builder = builder.header(header::CONTENT_LENGTH, body.len());
+    }
     builder
         .status(status)
-        .body(Full::new(if suppress_body { Bytes::new() } else { body }))
+        .body(buffered(if suppress_body || no_content {
+            Bytes::new()
+        } else {
+            body
+        }))
         .map_err(|_| "could not build response")
 }
 
-fn plain(status: StatusCode, message: &'static str) -> ServerResponse {
+pub fn plain(status: StatusCode, message: &'static str) -> ServerResponse {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::CONTENT_LENGTH, message.len())
-        .body(Full::new(Bytes::from_static(message.as_bytes())))
+        .body(buffered(Bytes::from_static(message.as_bytes())))
         .expect("fixed response is valid")
 }
 
@@ -542,6 +566,9 @@ mod tests {
             "wp-config.php.bak",
             "backup.SQL",
             "site/.env",
+            "wp-config.php",
+            "wp-content/uploads/2026/test.PHP",
+            "wp-config.php.txt",
         ] {
             assert!(is_sensitive_path(Path::new(path)), "{path}");
         }
@@ -625,6 +652,7 @@ mod tests {
             Path::new("."),
             Path::new("index.php"),
             "/index.php",
+            false,
         );
         assert!(!params.contains_key("HTTP_PROXY"));
     }

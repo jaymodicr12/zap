@@ -136,4 +136,22 @@ echo 'upload=' . (isset($_FILES['file']) ? file_get_contents($_FILES['file']['tm
             .contains("content-type: text/css"),
         "{response}"
     );
+    let tag = response
+        .lines()
+        .find_map(|line| line.strip_prefix("etag: "))
+        .expect("static responses include an ETag");
+    let cached = request(
+        zap_port,
+        &format!(
+            "GET /style.css HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {tag}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(cached.starts_with("HTTP/1.1 304"), "{cached}");
+    assert!(cached.ends_with("\r\n\r\n"));
+    let head = request(
+        zap_port,
+        "HEAD /style.css HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert!(head.contains("content-length: 8\r\n"), "{head}");
+    assert!(head.ends_with("\r\n\r\n"));
 }

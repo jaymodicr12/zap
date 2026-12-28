@@ -1,0 +1,57 @@
+name: ZAP CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux and PHP FastCGI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install PHP CGI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y php-cgi
+      - name: Check formatting and Clippy
+        run: |
+          rustup component add rustfmt clippy
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Run Rust tests
+        run: cargo test --locked
+      - name: Test real PHP requests
+        run: |
+          export ZAP_TEST_PHP_CGI="$(command -v php-cgi)"
+          cargo test --locked --test php_integration -- --ignored
+
+  windows:
+    name: Windows tests and demo
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run Rust tests
+        run: cargo test --locked
+      - name: Build Windows demo
+        run: |
+          cargo build --release --locked
+          New-Item -ItemType Directory -Path demo/www
+          Copy-Item target/release/zap-server.exe,zap.toml -Destination demo
+          Copy-Item www/index.html,www/probe.php -Destination demo/www
+      - name: Upload Windows demo
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: zap-windows
+          path: demo/
+          if-no-files-found: error
+          retention-days: 14

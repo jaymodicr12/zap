@@ -7,8 +7,10 @@ use std::{
 use thiserror::Error;
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub tls: Option<Tls>,
+    pub header_timeout_seconds: u64,
     pub listen: SocketAddr,
     pub document_root: PathBuf,
     pub php_backend: Option<SocketAddr>,
@@ -20,9 +22,18 @@ pub struct Config {
     pub index_files: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tls {
+    pub certificate: PathBuf,
+    pub private_key: PathBuf,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
+            tls: None,
+            header_timeout_seconds: 10,
             listen: "127.0.0.1:8080".parse().expect("valid default address"),
             document_root: PathBuf::from("./www"),
             php_backend: Some("127.0.0.1:9000".parse().expect("valid default address")),
@@ -53,16 +64,20 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("max_connections must be greater than zero")]
+    #[error("max_connections must be positive and within the semaphore limit")]
     NoConnections,
     #[error("max_request_bytes and max_response_bytes must be greater than zero")]
     NoBodyLimit,
-    #[error("request_timeout_seconds must be greater than zero")]
+    #[error("request and header timeouts must be between 1 and 86400 seconds")]
     NoTimeout,
     #[error("index_files must contain only simple file names")]
     InvalidIndex,
     #[error("document_root must be a directory")]
     NotDirectory,
+    #[error("TLS private key must be outside the document root")]
+    KeyInsideRoot,
+    #[error("cannot resolve TLS key: {0}")]
+    KeyPath(std::io::Error),
 }
 
 impl Config {
@@ -75,9 +90,11 @@ impl Config {
             path: path.into(),
             source: Box::new(source),
         })?;
-        if config.document_root.is_relative() {
-            let base = path.parent().unwrap_or_else(|| Path::new("."));
-            config.document_root = base.join(&config.document_root);
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        config.document_root = base.join(&config.document_root);
+        if let Some(tls) = &mut config.tls {
+            tls.certificate = base.join(&tls.certificate);
+            tls.private_key = base.join(&tls.private_key);
         }
         config.document_root =
             config
@@ -87,20 +104,36 @@ impl Config {
                     path: config.document_root.clone(),
                     source,
                 })?;
-        if config.max_connections == 0 {
+        if config.max_connections == 0
+            || config.max_connections > tokio::sync::Semaphore::MAX_PERMITS
+        {
             return Err(ConfigError::NoConnections);
         }
         if config.max_request_bytes == 0 || config.max_response_bytes == 0 {
             return Err(ConfigError::NoBodyLimit);
         }
-        if config.request_timeout_seconds == 0 {
+        if !(1..=86400).contains(&config.request_timeout_seconds)
+            || !(1..=86400).contains(&config.header_timeout_seconds)
+        {
             return Err(ConfigError::NoTimeout);
         }
         if !config.document_root.is_dir() {
             return Err(ConfigError::NotDirectory);
         }
+        if let Some(tls) = &config.tls
+            && tls
+                .private_key
+                .canonicalize()
+                .map_err(ConfigError::KeyPath)?
+                .starts_with(&config.document_root)
+        {
+            return Err(ConfigError::KeyInsideRoot);
+        }
         if config.index_files.iter().any(|name| {
-            name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':'])
+            name.is_empty()
+                || name.starts_with('.')
+                || name.ends_with(['.', ' '])
+                || name.contains(['/', '\\', ':'])
         }) {
             return Err(ConfigError::InvalidIndex);
         }

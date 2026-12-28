@@ -1,8 +1,8 @@
 # ZAP Web Server (v0.1.0)
 
-ZAP is an experimental Rust HTTP server that serves static files and forwards PHP requests to a FastCGI backend. You can try installing WordPress locally with it, but WordPress installation, login, uploads and permalinks have not yet been verified. A static page and a PHP probe have been tested on Windows.
+ZAP serves static files and forwards PHP requests to a FastCGI backend. The Windows setup has been used for WordPress installation, login and plugin installation. The current build has been checked against the WordPress setup page over HTTPS.
 
-Keep ZAP on `127.0.0.1` for local development. It is not production-ready: TLS, process supervision and other security features are missing. Some common sensitive file names are blocked, but this is not a complete access-control policy; keep secrets and backups outside the document root. Do not expose it to a network or the internet.
+Keep ZAP on `127.0.0.1` for local development. Public deployment still requires load testing, a review of filesystem permissions and isolation, and supervision for ZAP and PHP. Keep backups and credentials outside the document root.
 
 ## Run it
 
@@ -27,6 +27,16 @@ Keep PHP running and open `http://127.0.0.1:8080/probe.php`. A 502 or 504 means 
 
 ## Try WordPress locally
 
+For a site in `www/wordpress`, use the supplied `wordpress.toml` from the project directory. The site opens at `http://127.0.0.1:8081/`. Start PHP and MySQL first.
+
+```powershell
+cargo run --release -- wordpress.toml
+```
+
+After a Git reset, check for `www/wordpress/index.php` and `www/wordpress/wp-config.php`. Empty directories alone cannot run WordPress. Restore the site files and configuration from your backup, or extract a fresh WordPress distribution and use the installer with an empty database. The WordPress folder is ignored by Git. Keep a separate backup of the site and its database.
+
+### Fresh installation
+
 1. Download and extract WordPress from [wordpress.org](https://wordpress.org/download/) into, for example, `C:\sites\wordpress`. The directory should contain `index.php`, `wp-admin`, `wp-content` and `wp-includes`.
 2. Start MySQL or MariaDB and create an empty database and a database user with privileges for it. Have the database name, username, password and host ready. PHP needs its `mysqli` extension enabled. You may use an existing WordPress database, but changes will affect that site; use a separate database or a backup for an isolated test.
 3. Stop ZAP and edit `zap.toml` to point to WordPress and PHP:
@@ -45,6 +55,18 @@ Keep PHP running and open `http://127.0.0.1:8080/probe.php`. A 502 or 504 means 
 
 ZAP does not start PHP or MySQL automatically; keep both running while using WordPress.
 
+## HTTPS
+
+To enable HTTPS, append this section at the end of your chosen TOML file. Use a PEM certificate chain and its matching private key. Paths are relative to the configuration file. Keep the key outside the document root.
+
+```toml
+[tls]
+certificate = "./certs/fullchain.pem"
+private_key = "./certs/privkey.pem"
+```
+
+Restart ZAP and use `https://` on the configured port. Each listener uses one scheme. The certificate must match the hostname or IP used in the browser. ZAP sets PHP's `HTTPS` and `REQUEST_SCHEME` variables. For an existing WordPress site, check that its configured URLs match the scheme and port. ZAP uses HTTP/1.1 with Rustls and the ring provider for TLS 1.2 and 1.3.
+
 ## Test the PHP gateway
 
 The ordinary `cargo test` suite does not require PHP. To run the additional integration test with a real PHP CGI process on temporary local ports:
@@ -56,6 +78,20 @@ cargo test --test php_integration -- --ignored
 
 The test starts isolated ZAP and PHP processes, then checks a rewritten URL, request and response cookies, a multipart upload and a static file. It uses temporary files and does not need or alter a WordPress database. It does not replace a full WordPress installation test.
 
+## Test a GitHub push
+
+The [ZAP CI workflow](.github/workflows/ci.yml) runs on pushes and pull requests. Open the repository's **Actions** tab, choose **ZAP CI**, then select the run for your commit. Windows and Linux run the Rust tests. Linux also checks formatting, runs Clippy and starts PHP CGI for the integration test. The PHP fixture uses a temporary directory and needs no WordPress database.
+
+To try the Windows build, sign in to GitHub and download **zap-windows** from the successful push run's **Artifacts** section within 14 days. Extract the ZIP and open PowerShell in the folder containing `zap-server.exe` and `zap.toml`. Run:
+
+```powershell
+.\zap-server.exe
+```
+
+Open `http://127.0.0.1:8080/` and look for “ZAP is serving this page”. To check PHP, start PHP CGI as described above and open `http://127.0.0.1:8080/probe.php`. The demo contains only the server, sample configuration and two demo files. For WordPress, use the separate setup instructions above.
+
+Commit the Rust source, tests, Cargo manifest and lockfile, workflow, documentation and sample configuration. Use a separate ignored file such as `wordpress.local.toml` for machine-specific settings. Keep WordPress data, credentials, certificates, database dumps and build output local.
+
 ## Configuration
 
 `zap.toml` is loaded from the current directory by default. Pass another path as the only argument if desired:
@@ -64,7 +100,11 @@ The test starts isolated ZAP and PHP processes, then checks a rewritten URL, req
 cargo run -- C:\sites\wordpress\zap.toml
 ```
 
-The document root is resolved relative to the configuration file, not the current working directory. `max_request_bytes` limits request bodies while they are read, `max_response_bytes` limits PHP output, `request_timeout_seconds` limits both body reading and the FastCGI operation separately, and `max_connections` limits concurrent connections. These controls are preliminary: static files and bounded request bodies are buffered in memory. Do not rely on these limits as production safeguards.
+The document root is resolved relative to the configuration file. `max_request_bytes` limits request bodies and `max_response_bytes` limits PHP output. Both are buffered. `request_timeout_seconds` limits body reading and FastCGI separately, and sets the shutdown deadline after Ctrl+C. `header_timeout_seconds` defaults to 10 seconds for each TLS handshake and HTTP header read. `max_connections` limits concurrent connections.
+
+ZAP streams static files in chunks of up to 64 KiB. A HEAD request reads file metadata only. Browsers can revalidate cached assets with `If-None-Match`. A matching ETag returns HTTP 304 without transferring the file again. The tag uses file length and modification time. PHP responses retain application cache controls.
+
+ZAP blocks direct requests to `wp-config.php`, common backup and key files, hidden paths and PHP scripts under uploads directories. Filesystem checks and file opening are separate operations. Restrict who can modify the document root and its links.
 
 ## Request lifecycle
 

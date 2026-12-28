@@ -1,0 +1,5 @@
+listen = "127.0.0.1:8081"
+document_root = "./www/wordpress"
+php_backend = "127.0.0.1:9000"
+wordpress_rewrite = true
+index_files = ["index.php", "index.html"]
