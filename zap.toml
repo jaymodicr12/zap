@@ -1,0 +1,19 @@
+# Address on which ZAP accepts browser connections.
+listen = "127.0.0.1:8080"
+
+# This is resolved relative to this configuration file.
+document_root = "./www"
+
+# Run PHP on Windows with, for example:
+#   php-cgi.exe -b 127.0.0.1:9000
+php_backend = "127.0.0.1:9000"
+
+max_request_bytes = 8388608
+max_response_bytes = 33554432
+request_timeout_seconds = 30
+max_connections = 128
+
+# WordPress-style front-controller routing: a non-file URL goes to index.php.
+wordpress_rewrite = true
+index_files = ["index.php", "index.html"]
+
