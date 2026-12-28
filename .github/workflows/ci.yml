@@ -45,7 +45,7 @@ jobs:
         run: |
           cargo build --release --locked
           New-Item -ItemType Directory -Path demo/www
-          Copy-Item target/release/zap-server.exe,zap.toml -Destination demo
+          Copy-Item target/release/zap-server.exe,zap.toml,LICENSE -Destination demo
           Copy-Item www/index.html,www/probe.php -Destination demo/www
       - name: Upload Windows demo
         if: github.event_name == 'push'

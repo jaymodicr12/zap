@@ -1,5 +1,7 @@
 # ZAP Web Server (v0.1.0)
 
+ZAP is available under the [MIT License](LICENSE).
+
 ZAP serves static files and forwards PHP requests to a FastCGI backend. The Windows setup has been used for WordPress installation, login and plugin installation. The current build has been checked against the WordPress setup page over HTTPS.
 
 Keep ZAP on `127.0.0.1` for local development. Public deployment still requires load testing, a review of filesystem permissions and isolation, and supervision for ZAP and PHP. Keep backups and credentials outside the document root.
