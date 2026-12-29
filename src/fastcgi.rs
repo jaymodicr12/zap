@@ -15,6 +15,8 @@ const PARAMS: u8 = 4;
 const STDIN: u8 = 5;
 const STDOUT: u8 = 6;
 const STDERR: u8 = 7;
+const GET_VALUES: u8 = 9;
+const GET_VALUES_RESULT: u8 = 10;
 const RESPONDER: u16 = 1;
 const REQUEST_ID: u16 = 1;
 
@@ -38,6 +40,18 @@ pub enum Error {
 pub struct Response {
     pub stdout: Bytes,
     pub stderr: Bytes,
+}
+
+// A listening socket can accept TCP connections before PHP is ready. A
+// management query checks the FastCGI loop without executing a PHP script.
+pub async fn check_ready(mut stream: TcpStream) -> Result<(), Error> {
+    let mut query = Vec::new();
+    encode_param(&mut query, b"FCGI_MAX_CONNS", b"");
+    write_record(&mut stream, GET_VALUES, &query).await?;
+    match read_record(&mut stream).await? {
+        (GET_VALUES_RESULT, 0, _) => Ok(()),
+        _ => Err(Error::InvalidRecord),
+    }
 }
 
 pub async fn execute(
@@ -108,11 +122,15 @@ async fn write_chunks(stream: &mut TcpStream, kind: u8, data: &[u8]) -> Result<(
 async fn write_record(stream: &mut TcpStream, kind: u8, content: &[u8]) -> Result<(), Error> {
     let length: u16 = content.len().try_into().map_err(|_| Error::InvalidRecord)?;
     let padding = (8 - (content.len() % 8)) % 8;
+    let request_id = match kind {
+        GET_VALUES | GET_VALUES_RESULT => 0,
+        _ => REQUEST_ID,
+    };
     let header = [
         VERSION_1,
         kind,
         0,
-        REQUEST_ID as u8,
+        request_id as u8,
         (length >> 8) as u8,
         length as u8,
         padding as u8,
@@ -170,6 +188,32 @@ fn encode_length(target: &mut Vec<u8>, length: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn readiness_requires_a_fastcgi_reply() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let mut probe = std::pin::pin!(check_ready(client));
+        tokio::select! {
+            result = &mut probe => panic!("probe finished before a reply: {result:?}"),
+            query = read_record(&mut server) => {
+                let (kind, id, content) = query.unwrap();
+                assert_eq!((kind, id), (GET_VALUES, 0));
+                assert!(!content.is_empty());
+            }
+        }
+        write_record(&mut server, GET_VALUES_RESULT, &[])
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), probe)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[test]
     fn parameter_encoding_uses_short_and_long_lengths() {
         let mut out = Vec::new();

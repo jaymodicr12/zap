@@ -137,43 +137,71 @@ impl Pool {
 
 impl Worker {
     async fn start(settings: &PhpPool) -> io::Result<Self> {
-        // php-cgi binds its own socket. Release the temporary reservation just
-        // before spawning and wait for the listener before advertising it.
-        let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let address = reservation.local_addr()?;
-        drop(reservation);
-        let mut command = Command::new(&settings.executable);
-        if let Some(ini) = &settings.ini {
-            command.arg("-c").arg(ini);
-            if let Some(directory) = ini.parent() {
-                command.current_dir(directory);
+        timeout(STARTUP_TIMEOUT, Self::launch(settings)).await?
+    }
+
+    async fn launch(settings: &PhpPool) -> io::Result<Self> {
+        let mut retries_left = 2;
+        loop {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let address = listener.local_addr()?;
+            let mut command = Command::new(&settings.executable);
+            if let Some(ini) = &settings.ini {
+                command.arg("-c").arg(ini);
+                if let Some(directory) = ini.parent() {
+                    command.current_dir(directory);
+                }
             }
+
+            // On Unix php-cgi recognizes a listening socket on stdin as its
+            // FastCGI endpoint. Keep the port bound across the whole handoff.
+            #[cfg(unix)]
+            command.stdin(Stdio::from(std::os::fd::OwnedFd::from(listener)));
+            #[cfg(not(unix))]
+            {
+                // Windows php-cgi must bind its own TCP socket.
+                drop(listener);
+                command
+                    .stdin(Stdio::null())
+                    .arg("-b")
+                    .arg(address.to_string());
+            }
+
+            let mut child = command
+                .env("PHP_FCGI_MAX_REQUESTS", "0")
+                .env_remove("PHP_FCGI_CHILDREN")
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true)
+                .spawn()?;
+            drop(command);
+            let check = async {
+                loop {
+                    if let Ok(stream) = TcpStream::connect(address).await {
+                        return fastcgi::check_ready(stream).await.map_err(io::Error::other);
+                    }
+                    sleep(Duration::from_millis(25)).await;
+                }
+            };
+            let status = tokio::select! {
+                biased;
+                status = child.wait() => status?,
+                result = check => {
+                    result?;
+                    return Ok(Self { child, address });
+                }
+            };
+
+            // php-cgi exits with 255 when its bind fails. Retry with a fresh
+            // address within the original deadline, before serving any request.
+            if cfg!(unix) || status.code() != Some(255) || retries_left == 0 {
+                return Err(io::Error::other(format!(
+                    "php-cgi exited during startup: {status}"
+                )));
+            }
+            retries_left -= 1;
+            warn!(%address, %status, retries_left, "Retrying PHP worker startup");
         }
-        let mut child = command
-            .arg("-b")
-            .arg(address.to_string())
-            .env("PHP_FCGI_MAX_REQUESTS", "0")
-            .env_remove("PHP_FCGI_CHILDREN")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()?;
-        let check = async {
-            loop {
-                if let Some(status) = child.try_wait()? {
-                    return Err(io::Error::other(format!(
-                        "php-cgi exited during startup: {status}"
-                    )));
-                }
-                if TcpStream::connect(address).await.is_ok() {
-                    return Ok(());
-                }
-                sleep(Duration::from_millis(25)).await;
-            }
-        };
-        timeout(STARTUP_TIMEOUT, check).await??;
-        Ok(Self { child, address })
     }
 }
 
