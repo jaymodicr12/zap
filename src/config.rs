@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -13,6 +14,7 @@ pub struct Config {
     pub header_timeout_seconds: u64,
     pub listen: SocketAddr,
     pub document_root: PathBuf,
+    pub sites: BTreeMap<String, PathBuf>,
     pub php_backend: Option<SocketAddr>,
     pub php_pool: Option<PhpPool>,
     pub max_request_bytes: usize,
@@ -27,14 +29,28 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct PhpPool {
     pub executable: PathBuf,
+    pub ini: Option<PathBuf>,
     #[serde(default = "default_workers")]
     pub workers: usize,
+    pub max_workers: Option<usize>,
+    #[serde(default = "default_idle_timeout")]
+    pub idle_timeout_seconds: u64,
     #[serde(default = "default_max_requests")]
     pub max_requests: usize,
 }
 
 fn default_workers() -> usize {
     2
+}
+
+fn default_idle_timeout() -> u64 {
+    30
+}
+
+impl PhpPool {
+    pub fn worker_limit(&self) -> usize {
+        self.max_workers.unwrap_or(self.workers)
+    }
 }
 
 fn default_max_requests() -> usize {
@@ -55,6 +71,7 @@ impl Default for Config {
             header_timeout_seconds: 10,
             listen: "127.0.0.1:8080".parse().expect("valid default address"),
             document_root: PathBuf::from("./www"),
+            sites: BTreeMap::new(),
             php_backend: None,
             php_pool: None,
             max_request_bytes: 8 * 1024 * 1024,
@@ -100,10 +117,20 @@ pub enum ConfigError {
     KeyPath(std::io::Error),
     #[error("choose either php_backend or [php_pool]")]
     ConflictingPhp,
-    #[error("php_pool requires 1 to 64 workers and a positive max_requests")]
+    #[error(
+        "php_pool requires 1 <= workers <= max_workers <= 64, positive max_requests and idle_timeout_seconds between 1 and 86400"
+    )]
     InvalidPool,
     #[error("cannot resolve php_pool.executable: {0}")]
     PhpExecutable(std::io::Error),
+    #[error("cannot resolve php_pool.ini: {0}")]
+    PhpIni(std::io::Error),
+    #[error("php_pool.executable must be a regular executable file")]
+    InvalidExecutable,
+    #[error("php_pool.ini must be a readable file")]
+    InvalidIni,
+    #[error("invalid site hostname: {0}")]
+    InvalidSite(String),
 }
 
 impl Config {
@@ -118,7 +145,11 @@ impl Config {
         })?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         if let Some(pool) = &mut config.php_pool {
-            if !(1..=64).contains(&pool.workers) || pool.max_requests == 0 {
+            if pool.workers == 0
+                || !(pool.workers..=64).contains(&pool.worker_limit())
+                || pool.max_requests == 0
+                || !(1..=86400).contains(&pool.idle_timeout_seconds)
+            {
                 return Err(ConfigError::InvalidPool);
             }
             if config.php_backend.is_some() {
@@ -128,22 +159,55 @@ impl Config {
                 .join(&pool.executable)
                 .canonicalize()
                 .map_err(ConfigError::PhpExecutable)?;
+            let metadata = pool
+                .executable
+                .metadata()
+                .map_err(ConfigError::PhpExecutable)?;
+            if !metadata.is_file() {
+                return Err(ConfigError::InvalidExecutable);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 == 0 {
+                    return Err(ConfigError::InvalidExecutable);
+                }
+            }
+            if let Some(ini) = &mut pool.ini {
+                *ini = base
+                    .join(&ini)
+                    .canonicalize()
+                    .map_err(ConfigError::PhpIni)?;
+                if !ini.is_file() || fs::File::open(ini).is_err() {
+                    return Err(ConfigError::InvalidIni);
+                }
+            }
         } else if config.php_backend.is_none() {
             config.php_backend = Some(([127, 0, 0, 1], 9000).into());
         }
-        config.document_root = base.join(&config.document_root);
+        if config.sites.is_empty() {
+            config.document_root = resolve_root(base, &config.document_root)?;
+        }
+        for (host, root) in &mut config.sites {
+            if host.len() > 253
+                || !host.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                })
+            {
+                return Err(ConfigError::InvalidSite(host.clone()));
+            }
+            *root = resolve_root(base, root)?;
+        }
         if let Some(tls) = &mut config.tls {
             tls.certificate = base.join(&tls.certificate);
             tls.private_key = base.join(&tls.private_key);
         }
-        config.document_root =
-            config
-                .document_root
-                .canonicalize()
-                .map_err(|source| ConfigError::DocumentRoot {
-                    path: config.document_root.clone(),
-                    source,
-                })?;
         if config.max_connections == 0
             || config.max_connections > tokio::sync::Semaphore::MAX_PERMITS
         {
@@ -157,17 +221,16 @@ impl Config {
         {
             return Err(ConfigError::NoTimeout);
         }
-        if !config.document_root.is_dir() {
-            return Err(ConfigError::NotDirectory);
-        }
-        if let Some(tls) = &config.tls
-            && tls
+        if let Some(tls) = &config.tls {
+            let key = tls
                 .private_key
                 .canonicalize()
-                .map_err(ConfigError::KeyPath)?
-                .starts_with(&config.document_root)
-        {
-            return Err(ConfigError::KeyInsideRoot);
+                .map_err(ConfigError::KeyPath)?;
+            if key.starts_with(&config.document_root)
+                || config.sites.values().any(|root| key.starts_with(root))
+            {
+                return Err(ConfigError::KeyInsideRoot);
+            }
         }
         if config.index_files.iter().any(|name| {
             name.is_empty()
@@ -179,4 +242,15 @@ impl Config {
         }
         Ok(config)
     }
+}
+
+fn resolve_root(base: &Path, root: &Path) -> Result<PathBuf, ConfigError> {
+    let path = base.join(root);
+    let root = path
+        .canonicalize()
+        .map_err(|source| ConfigError::DocumentRoot { path, source })?;
+    if !root.is_dir() {
+        return Err(ConfigError::NotDirectory);
+    }
+    Ok(root)
 }

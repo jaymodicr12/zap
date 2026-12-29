@@ -1,3 +1,4 @@
+mod cli;
 mod config;
 mod fastcgi;
 mod php_pool;
@@ -9,10 +10,7 @@ use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
     env,
-    fs::File,
-    io::BufReader,
     net::SocketAddr,
-    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -23,21 +21,55 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    },
+};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("ZAP: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let (config_path, check) = match cli::parse(env::args_os().skip(1)) {
+        Ok(cli::Command::Help) => {
+            println!("{}", cli::HELP);
+            return Ok(());
+        }
+        Ok(cli::Command::Version) => {
+            println!("zap-server {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Ok(cli::Command::Serve(path)) => (path, false),
+        Ok(cli::Command::Check(path)) => (path, true),
+        Err(error) => {
+            eprintln!("{error}\n\n{}", cli::HELP);
+            std::process::exit(2);
+        }
+    };
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-    let config_path = env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("zap.toml"));
     let config = Config::load(&config_path)?;
-    let tls = config.tls.as_ref().map(load_tls).transpose()?;
+    let mut tls = config.tls.as_ref().map(load_tls).transpose()?;
+    if check {
+        println!("Configuration valid: {}", config_path.display());
+        return Ok(());
+    }
+    let tls_files = config.tls.clone();
+    let mut signals = Signals::new()?;
     let header_timeout = Duration::from_secs(config.header_timeout_seconds);
     let drain_timeout = Duration::from_secs(config.request_timeout_seconds);
     let listener = TcpListener::bind(config.listen).await?;
@@ -46,17 +78,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(settings) => Some(php_pool::Pool::start(settings).await?),
         None => None,
     };
-    info!(listen = %listener.local_addr()?, https = tls.is_some(), document_root = %config.document_root.display(), php_backend = ?config.php_backend, php_workers = config.php_pool.as_ref().map_or(0, |p| p.workers), "ZAP Web Server started");
+    info!(listen = %listener.local_addr()?, https = tls.is_some(), sites = config.sites.len(), php_backend = ?config.php_backend, php_workers = config.php_pool.as_ref().map_or(0, |p| p.workers), php_max_workers = config.php_pool.as_ref().map_or(0, |p| p.worker_limit()), "ZAP Web Server started");
     let app = App::new(config, pool);
     let (shutdown, stop) = watch::channel(false);
     let mut connections = JoinSet::new();
-    let signal = tokio::signal::ctrl_c();
-    tokio::pin!(signal);
     loop {
         let (stream, remote_addr) = tokio::select! {
-            result = &mut signal => {
-                result?;
-                break;
+            event = signals.next() => {
+                if !event? {
+                    break;
+                }
+                if let Some(files) = &tls_files {
+                    match load_tls(files) {
+                        Ok(acceptor) => {
+                            tls = Some(acceptor);
+                            info!("TLS certificate reloaded");
+                        }
+                        Err(error) => error!(%error, "TLS reload failed, retaining previous certificate"),
+                    }
+                }
+                continue;
             }
             Some(result) = connections.join_next() => {
                 if let Err(error) = result {
@@ -101,11 +142,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+struct Signals {
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    reload: tokio::signal::unix::Signal,
+}
+
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            #[cfg(unix)]
+            terminate: signal(SignalKind::terminate())?,
+            #[cfg(unix)]
+            reload: signal(SignalKind::hangup())?,
+        })
+    }
+
+    // A hangup reloads the certificate. All other signals drain the server.
+    async fn next(&mut self) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.map(|_| false),
+            _ = self.terminate.recv() => Ok(false),
+            _ = self.reload.recv() => Ok(true),
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await.map(|_| false)
+    }
+}
+
 fn load_tls(tls: &config::Tls) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
-    let mut certs = BufReader::new(File::open(&tls.certificate)?);
-    let chain = rustls_pemfile::certs(&mut certs).collect::<Result<Vec<_>, _>>()?;
-    let mut keys = BufReader::new(File::open(&tls.private_key)?);
-    let key = rustls_pemfile::private_key(&mut keys)?.ok_or("missing PEM private key")?;
+    let chain = CertificateDer::pem_file_iter(&tls.certificate)?.collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(&tls.private_key)?;
     // Keep Windows builds independent of CMake. Ring supports classical TLS 1.2/1.3.
     #[allow(deprecated)]
     let provider = tokio_rustls::rustls::crypto::ring::default_provider();
@@ -130,8 +201,14 @@ async fn serve(
             let started = Instant::now();
             let method = request.method().clone();
             let path = request.uri().path().to_owned();
+            let host = request
+                .headers()
+                .get(http::header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
             let response = app.handle(request, remote_addr).await;
-            info!(%remote_addr, method = %method, path, status = %response.status(), elapsed_ms = started.elapsed().as_millis(), "request complete");
+            info!(target: "zap_access", %remote_addr, method = %method, host, path, status = %response.status(), elapsed_ms = started.elapsed().as_millis(), "request complete");
             Ok::<_, hyper::Error>(response)
         }
     });
@@ -148,6 +225,6 @@ async fn serve(
         }
     };
     if let Err(error) = result {
-        debug!(%remote_addr, %error, "connection failed");
+        warn!(%remote_addr, %error, "connection failed");
     }
 }

@@ -1,0 +1,9 @@
+listen = "127.0.0.1:8080"
+document_root = "./www"
+wordpress_rewrite = true
+
+[php_pool]
+executable = "./php/php-cgi.exe"
+ini = "./php/php.ini"
+workers = 2
+max_requests = 500

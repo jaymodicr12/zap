@@ -111,6 +111,23 @@ impl App {
         {
             return plain(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.\n");
         }
+        let root = if self.config.sites.is_empty() {
+            &self.config.document_root
+        } else {
+            let mut hosts = headers.get_all(header::HOST).iter();
+            let Some(host) = hosts
+                .next()
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<http::uri::Authority>().ok())
+                .filter(|value| !value.as_str().contains('@') && hosts.next().is_none())
+            else {
+                return plain(StatusCode::BAD_REQUEST, "Invalid Host header.\n");
+            };
+            let Some(root) = self.config.sites.get(&host.host().to_ascii_lowercase()) else {
+                return plain(StatusCode::MISDIRECTED_REQUEST, "Unknown site.\n");
+            };
+            root
+        };
         let request_path = uri.path();
         let relative = match safe_relative_path(request_path) {
             Ok(path) => path,
@@ -119,12 +136,12 @@ impl App {
         if is_sensitive_path(&relative) {
             return plain(StatusCode::FORBIDDEN, "Forbidden.\n");
         }
-        let candidate = self.config.document_root.join(&relative);
-        let target = match self.resolve_target(&candidate, request_path).await {
+        let candidate = root.join(&relative);
+        let target = match self.resolve_target(root, &candidate, request_path).await {
             Ok(Some(target)) => target,
-            Ok(None) if self.config.wordpress_rewrite => {
-                let path = self.config.document_root.join("index.php");
-                match self.checked_file(&path).await {
+            Ok(None) if self.config.wordpress_rewrite && !is_php(&relative) => {
+                let path = root.join("index.php");
+                match Self::checked_file(root, &path).await {
                     Ok(true) => Target::Php {
                         path,
                         script_name: "/index.php".into(),
@@ -156,6 +173,7 @@ impl App {
                     headers,
                     body,
                     remote_addr,
+                    root,
                     path,
                     script_name,
                 )
@@ -166,6 +184,7 @@ impl App {
 
     async fn resolve_target(
         &self,
+        root: &Path,
         candidate: &Path,
         requested_path: &str,
     ) -> std::io::Result<Option<Target>> {
@@ -177,7 +196,7 @@ impl App {
         if metadata.is_dir() {
             for index in &self.config.index_files {
                 let index_path = candidate.join(index);
-                if self.checked_file(&index_path).await? {
+                if Self::checked_file(root, &index_path).await? {
                     let script_name = if requested_path == "/" {
                         format!("/{index}")
                     } else {
@@ -195,7 +214,7 @@ impl App {
             }
             return Ok(None);
         }
-        if !self.checked_file(candidate).await? {
+        if !Self::checked_file(root, candidate).await? {
             return Ok(None);
         }
         let script_name = if requested_path.is_empty() {
@@ -213,7 +232,7 @@ impl App {
         }))
     }
 
-    async fn checked_file(&self, path: &Path) -> std::io::Result<bool> {
+    async fn checked_file(root: &Path, path: &Path) -> std::io::Result<bool> {
         let metadata = match tokio::fs::metadata(path).await {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -226,7 +245,7 @@ impl App {
         // from exposing a file outside of the configured document root.
         let real_path = tokio::fs::canonicalize(path).await?;
         let relative = real_path
-            .strip_prefix(&self.config.document_root)
+            .strip_prefix(root)
             .map_err(|_| std::io::ErrorKind::PermissionDenied)?;
         if is_sensitive_path(relative) || is_php(path) != is_php(&real_path) {
             return Err(std::io::ErrorKind::PermissionDenied.into());
@@ -243,6 +262,7 @@ impl App {
         headers: HeaderMap,
         body: Bytes,
         remote_addr: SocketAddr,
+        root: &Path,
         script_path: PathBuf,
         script_name: String,
     ) -> ServerResponse {
@@ -253,7 +273,7 @@ impl App {
             &headers,
             &body,
             remote_addr,
-            &self.config.document_root,
+            root,
             &script_path,
             &script_name,
             self.config.tls.is_some(),
@@ -444,16 +464,18 @@ fn cgi_params(
         }
         // Never pass the client-controlled Proxy header as HTTP_PROXY: CGI
         // programs may interpret it as a proxy configuration environment variable.
-        if matches!(
-            name.as_str(),
-            "proxy"
-                | "connection"
-                | "transfer-encoding"
-                | "upgrade"
-                | "keep-alive"
-                | "te"
-                | "trailer"
-        ) {
+        if name.as_str().contains('_')
+            || matches!(
+                name.as_str(),
+                "proxy"
+                    | "connection"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "keep-alive"
+                    | "te"
+                    | "trailer"
+            )
+        {
             continue;
         }
         let cgi_name = format!("HTTP_{}", name.as_str().replace('-', "_").to_uppercase());
@@ -614,6 +636,7 @@ mod tests {
         for (path, expected) in [
             ("/style.css", StatusCode::OK),
             ("/wp-config.php.bak", StatusCode::FORBIDDEN),
+            ("/missing.php", StatusCode::NOT_FOUND),
             ("/a-permalink/", StatusCode::SERVICE_UNAVAILABLE),
         ] {
             let response = app
@@ -632,6 +655,52 @@ mod tests {
         std::fs::remove_file(root.join("style.css")).unwrap();
         std::fs::remove_file(root.join("wp-config.php.bak")).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn domain_routes_are_isolated_and_unknown_hosts_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sites = BTreeMap::new();
+        for name in ["one.test", "two.test"] {
+            let root = dir.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("index.html"), name).unwrap();
+            sites.insert(name.to_string(), root.canonicalize().unwrap());
+        }
+        let app = App::new(
+            Config {
+                sites,
+                ..Config::default()
+            },
+            None,
+        );
+        for (host, expected) in [
+            ("ONE.test:8081", Some("one.test")),
+            ("two.test", Some("two.test")),
+            ("other.test", None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, host.parse().unwrap());
+            let response = app
+                .route(
+                    Method::GET,
+                    "/".parse().unwrap(),
+                    http::Version::HTTP_11,
+                    headers,
+                    Bytes::new(),
+                    "127.0.0.1:1234".parse().unwrap(),
+                )
+                .await;
+            if let Some(page) = expected {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response.into_body().collect().await.unwrap().to_bytes(),
+                    page
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+            }
+        }
     }
 
     #[tokio::test]

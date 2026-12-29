@@ -11,7 +11,7 @@ permissions:
 jobs:
   linux:
     name: Linux and PHP FastCGI
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:
@@ -25,12 +25,39 @@ jobs:
           rustup component add rustfmt clippy
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
+      - name: Check dependencies against RustSec
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit
       - name: Run Rust tests
         run: cargo test --locked
       - name: Test real PHP requests
         run: |
           export ZAP_TEST_PHP_CGI="$(command -v php-cgi)"
           cargo test --locked -- --ignored
+      - name: Build and exercise Linux service
+        run: |
+          cargo build --release --locked
+          sudo install -m 0755 target/release/zap-server /usr/local/bin/zap-server
+          systemd-analyze verify packaging/linux/zap.service
+          bash tests/linux-smoke.sh
+          bash -n packaging/linux/renew-tls.sh
+          mkdir -p target/zap-linux
+          cp target/release/zap-server LICENSE README.md target/zap-linux/
+          cp -r packaging/linux target/zap-linux/
+          tar -czf target/zap-linux-x64.tar.gz -C target zap-linux
+          cd target
+          sha256sum zap-linux-x64.tar.gz > zap-linux-x64.tar.gz.sha256
+      - name: Upload Linux package
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: zap-linux-x64
+          path: |
+            target/zap-linux-x64.tar.gz
+            target/zap-linux-x64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
 
   windows:
     name: Windows tests and demo
@@ -47,6 +74,20 @@ jobs:
           New-Item -ItemType Directory -Path demo/www
           Copy-Item target/release/zap-server.exe,zap.toml,LICENSE -Destination demo
           Copy-Item www/index.html,www/probe.php -Destination demo/www
+      - name: Package and test bundled PHP
+        run: |
+          ./packaging/windows/package.ps1
+          $env:ZAP_TEST_PHP_CGI = (Resolve-Path target/zap-windows-php/php/php-cgi.exe).Path
+          cargo test --locked -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload Windows package with PHP
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: zap-windows-php
+          path: target/zap-windows-php/
+          if-no-files-found: error
+          retention-days: 14
       - name: Upload Windows demo
         if: github.event_name == 'push'
         uses: actions/upload-artifact@v7
@@ -55,3 +96,32 @@ jobs:
           path: demo/
           if-no-files-found: error
           retention-days: 14
+
+  release-linux:
+    name: Publish Linux release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: zap-linux-x64
+          path: release
+      - name: Verify and publish tagged package
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum -c zap-linux-x64.tar.gz.sha256
+          tar -xzf zap-linux-x64.tar.gz
+          version=$(./zap-linux/zap-server --version)
+          if [[ "$TAG" != "v${version#zap-server }" ]]; then
+            echo "Tag must match the packaged version ($version)"
+            exit 1
+          fi
+          gh release create "$TAG" --verify-tag --generate-notes --draft \
+            zap-linux-x64.tar.gz zap-linux-x64.tar.gz.sha256

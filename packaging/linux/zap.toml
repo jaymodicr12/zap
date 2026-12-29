@@ -1,0 +1,10 @@
+listen = "127.0.0.1:8081"
+document_root = "/srv/zap"
+wordpress_rewrite = true
+index_files = ["index.php", "index.html"]
+request_timeout_seconds = 30
+
+[php_pool]
+executable = "/usr/bin/php-cgi"
+workers = 2
+max_requests = 500

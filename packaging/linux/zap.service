@@ -1,0 +1,29 @@
+[Unit]
+Description=ZAP web server
+After=network.target
+
+[Service]
+Type=simple
+User=zap
+Group=zap
+ExecStartPre=/usr/local/bin/zap-server check --config /etc/zap/zap.toml
+ExecStart=/usr/local/bin/zap-server serve --config /etc/zap/zap.toml
+ExecReload=/usr/local/bin/zap-server check --config /etc/zap/zap.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=45
+NoNewPrivileges=true
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/zap/wp-content
+UMask=0027
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
