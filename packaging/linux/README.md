@@ -19,7 +19,7 @@ bash tests/linux-smoke.sh
 For a release download, replace the example tag with a published version. Verify the archive before extracting it.
 
 ```sh
-tag=v0.1.0
+tag=v1.0.0
 base="https://github.com/jaymodicr12/zap/releases/download/$tag"
 curl -fLO "$base/zap-linux-x64.tar.gz"
 curl -fLO "$base/zap-linux-x64.tar.gz.sha256"
@@ -101,8 +101,8 @@ Expect 403 for `wp-config.php`. Verify that an existing permalink loads, then te
 After the changes are committed and the CI jobs pass, tag the tested commit with a new version matching `Cargo.toml`. A push of a `v*` tag triggers the Linux release job after Windows and Linux pass. It checks the binary version and checksum, then creates a **draft** GitHub release with the archive and SHA-256 file. Ordinary pushes produce temporary CI artifacts.
 
 ```sh
-git tag -a v0.1.0 -m "ZAP 0.1.0"
-git push origin v0.1.0
+git tag -a v1.0.0 -m "ZAP 1.0.0"
+git push origin v1.0.0
 ```
 
 Use a fresh version for later releases. Review the draft and verify the package on a staging VPS before publishing it. Test the service under the intended account, confirm WordPress login, uploads and permalinks, exercise renewal and restart, and compare load and memory use against the site's traffic targets. Installation and site configuration happen separately on each VPS.

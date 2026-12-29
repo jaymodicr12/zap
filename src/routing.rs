@@ -420,7 +420,10 @@ fn cgi_params(
     // PHP installations with cgi.force_redirect enabled require this marker
     // before accepting a request from a web server/FastCGI gateway.
     params.insert("REDIRECT_STATUS".into(), "200".into());
-    params.insert("SERVER_SOFTWARE".into(), "ZAP/0.1.0".into());
+    params.insert(
+        "SERVER_SOFTWARE".into(),
+        concat!("ZAP/", env!("CARGO_PKG_VERSION")).into(),
+    );
     params.insert(
         "SERVER_PROTOCOL".into(),
         match version {

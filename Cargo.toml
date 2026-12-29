@@ -1,6 +1,6 @@
 [package]
 name = "zap-server"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "A small Rust HTTP server with FastCGI support for PHP applications such as WordPress."
 license = "MIT"

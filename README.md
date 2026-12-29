@@ -1,4 +1,4 @@
-# ZAP Web Server (v0.1.0)
+# ZAP Web Server (v1.0.0)
 
 ZAP is a Rust web server for static files and PHP applications such as WordPress. It uses Tokio for concurrent connections, Hyper for HTTP/1.1 and FastCGI to communicate with PHP. You can run it directly on Windows or Linux without Nginx or Apache.
 
@@ -33,7 +33,7 @@ Both commands use `zap.toml` in the current directory by default. Use `-c` or `-
 
 ## Windows downloads
 
-For Windows x64, sign in to GitHub and open **Actions → ZAP CI → successful push → Artifacts**. The downloads are available for 14 days. Choose the package for your setup.
+For Windows x64, download a ZIP from [GitHub Releases](https://github.com/jaymodicr12/zap/releases). For a development build, sign in to GitHub and open **Actions → ZAP CI → successful push → Artifacts**. CI artifacts are available for 14 days. Choose the package for your setup.
 
 | Artifact | Contents |
 | --- | --- |
